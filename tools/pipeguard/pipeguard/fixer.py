@@ -33,7 +33,7 @@ from pipeguard.trust_analyzer import NEGATED, glob_match
 AUD = "sts.amazonaws.com"
 SUB_KEY = trust_analyzer.KEY_PREFIX + "sub"
 AUD_KEY = trust_analyzer.KEY_PREFIX + "aud"
-FIX_RULES = ("PG-T01", "PG-T02", "PG-T03", "PG-T04", "PG-L01", "PG-L09")
+FIX_RULES = ("PG-T01", "PG-T02", "PG-T03", "PG-T04", "PG-T05", "PG-L01", "PG-L09")
 ID_RE = re.compile(r"^[0-9]{1,20}$")
 SAFE_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
@@ -585,6 +585,8 @@ def _plan_role(role, result, owner, repo, ids, root):
         "AMBIGUOUS": "AMBIGUOUS: several trust policies match this role; which one is deployed cannot "
                      "be seen (PG-L08)",
         "KEYS_ONLY": "KEYS_ONLY: assumed only with long-lived keys (PG-L07); move the job to OIDC first",
+        "CHAINED_SESSION": "CHAINED_SESSION: assumed with an earlier role's session credentials "
+                           "(role chaining); its trust policy trusts that role, not GitHub",
     }
     if role["status"] != "LINKED":
         out.update(status="CANNOT_FIX", reason=status_reason.get(role["status"], role["status"]))
@@ -722,7 +724,7 @@ def _summary(plan_result):
         if r["reason"]:
             out.append(f"   reason: {c(r['reason'])}")
         if r["status"] == "NO_FIX_NEEDED":
-            out.append("   no trust-policy fix needed (no PG-T01..T04, PG-L01 or PG-L09 finding)")
+            out.append("   no trust-policy fix needed (no PG-T01..T05, PG-L01 or PG-L09 finding)")
         if r["old_class"]:
             out.append(f"   class: {r['old_class']} -> {r['new_class'] or 'no new policy'}")
         if r["kept"]:

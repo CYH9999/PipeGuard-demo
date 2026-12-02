@@ -42,12 +42,16 @@ RULE_SEVERITY = {"PG-L00": "UNKNOWN", "PG-L02": "LOW", "PG-L03": "UNKNOWN", "PG-
                  "PG-L05": "UNKNOWN", "PG-L06": "UNKNOWN", "PG-L07": "MEDIUM", "PG-L08": "UNKNOWN",
                  "PG-L09": "LOW"}
 # PG-L01 takes the severity of its widest excess category (D10).
+# REUSED_NAME (P15, DECISIONS D15.2): the owner's and the repository's NAMES are the needed ones,
+# only an immutable ID differs: it matters only if a name is released and registered again.
 CATEGORY_SEVERITY = {"OUTSIDE_OWNER": "CRITICAL", "OTHER_REPO": "HIGH", "OTHER_CONTEXT": "MEDIUM",
-                     "NAME_SUFFIX": "LOW"}
+                     "NAME_SUFFIX": "LOW", "REUSED_NAME": "LOW"}
 CATEGORY_TEXT = {"OUTSIDE_OWNER": "a repository outside the owner",
                  "OTHER_REPO": "another repository of the owner",
                  "OTHER_CONTEXT": "another branch, tag, environment or pull request",
-                 "NAME_SUFFIX": "a name that extends a needed name"}
+                 "NAME_SUFFIX": "a name that extends a needed name",
+                 "REUSED_NAME": "the same names under other immutable IDs, only if a name is "
+                                "released and registered again"}
 
 ROLE_ARN_RE = re.compile(r"^arn:(aws[a-z-]*):iam::(\d{12}):role/((?:[\w+=,.@-]+/)*)([\w+=,.@-]+)$",
                          re.ASCII)
@@ -398,6 +402,24 @@ def _policy_ids(policy, owner, repo):
     return sorted(pairs), owner_ids, repo_ids
 
 
+def _wild_id_pairs(policy, owner, repo):
+    """ID pairs filled in from StringLike values with a wildcard in an ID part and this owner's and
+    repository's literal names (P15): the context probes are then also built in the immutable form
+    such a value accepts, so its other branches / pull requests are seen as excess."""
+    pairs = set()
+    for s in _github_allow(policy):
+        for record in s["sub"]:
+            m = OPERATOR_RE.match(record["operator"])
+            if not m or m.group(2) != "StringLike":
+                continue
+            for value in record["values"]:
+                w = trust_analyzer.id_wildcard(value)
+                if w and w.group(1) == owner and w.group(3) == repo:
+                    pairs.add((trust_analyzer.fill_id(w.group(2)),
+                               trust_analyzer.fill_id(w.group(4), "999999998")))
+    return sorted(pairs)
+
+
 def _immutable(sub, owner, repo, ids):
     return sub.replace(f"repo:{owner}/{repo}:", f"repo:{owner}@{ids[0]}/{repo}@{ids[1]}:", 1)
 
@@ -463,7 +485,11 @@ def _candidates(policy, owner, repo, contexts, pairs, owner_ids):
         for oid in sorted(owner_ids):
             add(f"repo:{o}@{oid}/{r}@999999998:{ctx}", "repository re-created with another ID")
             add(f"repo:{o}@{oid}/evil-repo@999999997:{ctx}", "other repository of the same owner")
-    for base in [f"repo:{o}/{r}"] + [f"repo:{o}@{a}/{r}@{b}" for a, b in pairs]:
+    wild_pairs = [p for p in _wild_id_pairs(policy, owner, repo) if p not in pairs]
+    for a, b in wild_pairs:  # the needed contexts themselves, under IDs the policy does not write
+        for ctx in contexts:
+            add(f"repo:{o}@{a}/{r}@{b}:{ctx}", "same names, other IDs")
+    for base in [f"repo:{o}/{r}"] + [f"repo:{o}@{a}/{r}@{b}" for a, b in list(pairs) + wild_pairs]:
         add(f"{base}:pull_request", "pull request")
         add(f"{base}:ref:refs/heads/feature-x", "other branch")
         add(f"{base}:ref:refs/tags/evil-tag", "other tag")
@@ -502,20 +528,24 @@ def _is_name_variant(ctx, needed_contexts):
 
 
 def _category(sub, source, owner, repo, owner_ids, repo_ids, needed_contexts, needed_patterns):
-    """OUTSIDE_OWNER / OTHER_REPO / OTHER_CONTEXT / NAME_SUFFIX, None if needed, 'UNPARSED'."""
+    """OUTSIDE_OWNER / OTHER_REPO / OTHER_CONTEXT / NAME_SUFFIX / REUSED_NAME, None if needed,
+    'UNPARSED'. The categories are decided by the NAMES (P15, D15.2): an owner or repository ID
+    that the policy does not write, with the needed names, is REUSED_NAME (LOW) unless the
+    context is itself excess (then the context category, which is wider or equal)."""
     m = SUB_RE.match(sub)
     if not m:
         return "UNPARSED"
     owner_part, repo_part, ctx = m.groups()
     oname, _, oid = owner_part.partition("@")
     rname, _, rid = repo_part.partition("@")
-    if oname != owner or (oid and oid not in owner_ids):
+    if oname != owner:
         return "OUTSIDE_OWNER"
-    if rname != repo or (rid and rid not in repo_ids):
+    if rname != repo:
         return "OTHER_REPO"
+    reused = bool((oid and oid not in owner_ids) or (rid and rid not in repo_ids))
     classic = f"repo:{owner}/{repo}:{ctx}"
     if ctx in needed_contexts or any(glob_match(p, classic) for p in needed_patterns):
-        return None
+        return "REUSED_NAME" if reused else None
     # The LOW category is for a wildcard inside a needed name: only probes can show it; a literal
     # value written in the policy is an exact other branch / environment (MEDIUM).
     if source != "policy value" and _is_name_variant(ctx, needed_contexts):
@@ -842,6 +872,13 @@ def scan(path, repo, keep_documents=False):
                       any(m["role"] == role_name for m in e["mapped"])]
         for e in candidates:
             named_by_workflow.add(id(e))
+        if not g["uses"] and all(u["via"] == "CHAINED_SESSION" for u in g["all_uses"]):
+            # P16 (D15.3): assumed with an earlier role's session credentials; its trust policy
+            # trusts that role (sts:AssumeRole), not GitHub's OIDC provider: nothing to link.
+            entry_out["status"] = "CHAINED_SESSION"
+            entry_out["notes"].append("assumed with the session credentials of an earlier role "
+                                      "(role chaining), not with a GitHub token; not linked")
+            continue
         if not g["uses"]:
             entry_out["status"] = "KEYS_ONLY"
             entry_out["notes"].append("assumed only with long-lived keys; not linked (see PG-L07)")

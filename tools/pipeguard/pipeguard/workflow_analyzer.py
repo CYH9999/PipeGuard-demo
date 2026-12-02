@@ -56,6 +56,20 @@ PR_CODE_MARKERS = {
 }
 KEY_ENV_NAMES = {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
 KEY_INPUT_NAMES = {"aws-access-key-id", "aws-secret-access-key"}
+# P16 (DECISIONS D15.3), configure-aws-credentials README v6.3.0: with `output-credentials: true`
+# a step outputs "aws-access-key-id, aws-secret-access-key, aws-session-token, ..."; by default it
+# exports "AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN" as environment variables;
+# `role-chaining` means "Use existing credentials from the environment to assume a new role".
+# A key value that is exactly one of these references to an EARLIER configure-aws-credentials step
+# of the same job that assumes a role is that role's temporary session: CHAINED_SESSION, not
+# long-lived keys. Anything else (secrets.*, vars.*, a literal, a run step's outputs, a later step,
+# another job, an expression with a fallback) stays long-lived keys (PG-W01).
+SESSION_INPUT = "aws-session-token"
+SESSION_ENV = "AWS_SESSION_TOKEN"
+CREDENTIAL_OUTPUTS = {"aws-access-key-id", "aws-secret-access-key", "aws-session-token"}
+STEP_OUTPUT_RE = re.compile(r"\$\{\{\s*steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z0-9_-]+)\s*\}\}")
+ENV_CREDENTIAL_RE = re.compile(
+    r"\$\{\{\s*env\.(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)\s*\}\}")
 ROLE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:iam::\d{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHORT_SHA_RE = re.compile(r"^[0-9a-f]{7,39}$")
@@ -275,6 +289,40 @@ def _keys_in(mapping, names, where, report, job, step=None):
     return evidence
 
 
+def _chained_from(value, creds_steps):
+    """The step number of the earlier credentials step a key value comes from, else None (P16)."""
+    text = str(value).strip()
+    if m := STEP_OUTPUT_RE.fullmatch(text):
+        return creds_steps["ids"].get(m.group(1)) if m.group(2) in CREDENTIAL_OUTPUTS else None
+    if ENV_CREDENTIAL_RE.fullmatch(text) and creds_steps["numbers"]:
+        return creds_steps["numbers"][-1]
+    return None
+
+
+def _split_session(items, mapping, names, creds_steps, where, step):
+    """Move the key items whose value comes from an earlier credentials step into session items,
+    with the session token given next to them. Returns (long-lived key items, session items)."""
+    if not items or not isinstance(mapping, YMap):
+        return items, []
+    by_name = {str(k): v for k, v in mapping.items()}
+    keys, session = [], []
+    for item in items:
+        source = _chained_from(by_name[item["name"]], creds_steps)
+        if source is None:
+            keys.append(item)
+        else:
+            session.append(dict(item, from_step=source))
+    if session:
+        for key, value in mapping.items():
+            is_token = (key.lower() == SESSION_INPUT if names is KEY_INPUT_NAMES
+                        else key.upper() == SESSION_ENV)
+            source = _chained_from(value, creds_steps) if is_token and value is not None else None
+            if source is not None:
+                session.append({"where": where, "name": str(key), "value": _redact(value),
+                                "line": mapping.key_lines[key], "step": step, "from_step": source})
+    return keys, session
+
+
 def _w01(evidence, report, job):
     """One PG-W01 per place (env / with / secrets block) where keys appear."""
     groups = {}
@@ -477,6 +525,7 @@ def _steps(job, job_id, lines, report, facts):
                    "The job has no readable 'steps' list.", {"steps": None}, job_id)
         facts["unknown"] = True
         return
+    creds_steps = {"ids": {}, "numbers": []}  # earlier configure-aws-credentials steps with a role
     for number, (step, line) in enumerate(zip(steps, steps.item_lines), start=1):
         if not isinstance(step, YMap):
             report.add("PG-W00", line, f"Step {number} is not a mapping.", {"step": number}, job_id)
@@ -488,8 +537,12 @@ def _steps(job, job_id, lines, report, facts):
             if uses:
                 uses["step"] = number
                 facts["uses"].append(uses)
-        facts["keys"] += _keys_in(step.get("env"), KEY_ENV_NAMES, f"step {number} env", report,
-                                  job_id, number)
+        env_keys = _keys_in(step.get("env"), KEY_ENV_NAMES, f"step {number} env", report, job_id,
+                            number)
+        env_keys, env_session = _split_session(env_keys, step.get("env"), KEY_ENV_NAMES,
+                                               creds_steps, f"step {number} env", number)
+        facts["keys"] += env_keys
+        facts["session"] += env_session
         with_ = step.get("with")
         if with_ is not None and not isinstance(with_, YMap):
             report.add("PG-W00", step.key_lines["with"], f"Step {number} 'with' is not a mapping.",
@@ -501,7 +554,10 @@ def _steps(job, job_id, lines, report, facts):
             if checkout:
                 facts["pr_checkout"].append(checkout)
         key_inputs = _keys_in(with_, KEY_INPUT_NAMES, f"step {number} with", report, job_id, number)
+        key_inputs, session_inputs = _split_session(key_inputs, with_, KEY_INPUT_NAMES, creds_steps,
+                                                    f"step {number} with", number)
         facts["keys"] += key_inputs
+        facts["session"] += session_inputs
         role_keys = [k for k in (with_ or {}) if k.lower() == "role-to-assume"]
         if not role_keys:
             continue
@@ -516,8 +572,13 @@ def _steps(job, job_id, lines, report, facts):
         elif with_[role_key] is None or not str(with_[role_key]).strip():
             continue
         action = f"{uses['owner']}/{uses['repo']}".lower() if uses and uses["owner"] else None
+        # role-chaining only as the literal true; an expression is not evaluated (as before).
+        chaining = any(k.lower() == "role-chaining" and v is not None and str(v).strip().lower() == "true"
+                       for k, v in with_.items())
         if key_inputs:
             via = "KEYS"
+        elif action == AWS_CREDS_ACTION and (session_inputs or chaining):
+            via = "CHAINED_SESSION"  # P16: assumed with an earlier role's session credentials
         elif action == AWS_CREDS_ACTION:
             via = "OIDC"
         else:
@@ -536,6 +597,11 @@ def _steps(job, job_id, lines, report, facts):
             report.add("PG-W00", role["line"], f"The role ARN cannot be read from the file "
                        f"(role-to-assume: {role['raw']}); the trust policy cannot be matched.",
                        {"role": role["raw"]}, job_id)
+        if action == AWS_CREDS_ACTION and len(role_keys) == 1 and via in ("OIDC", "CHAINED_SESSION"):
+            # Its session can be used by later steps of this job (P16).
+            creds_steps["numbers"].append(number)
+            if isinstance(step.get("id"), str) and step["id"].strip():
+                creds_steps["ids"][step["id"].strip()] = number
 
 
 INDEX_FORM_RE = re.compile(r"""\[\s*['"]([^'"\]]*)['"]\s*\]""")
@@ -602,7 +668,7 @@ def _job(job_id, job, line, wf, lines, report, repo):
     out["environment"] = _environment(job, report, job_id)
 
     facts = {"keys": list(wf["keys"]), "roles": [], "uses": [], "unknown": False,
-             "pr_checkout": []}
+             "pr_checkout": [], "session": []}
     facts["keys"] += _keys_in(job.get("env"), KEY_ENV_NAMES, "job env", report, job_id)
     if "uses" in job:
         out["kind"] = "REUSABLE"
@@ -620,6 +686,7 @@ def _job(job_id, job, line, wf, lines, report, repo):
 
     has_keys = bool(facts["keys"])
     has_oidc = any(r["via"] == "OIDC" for r in facts["roles"])
+    has_chained = bool(facts["session"]) or any(r["via"] == "CHAINED_SESSION" for r in facts["roles"])
     has_unknown = facts["unknown"] or any(r["via"] == "UNKNOWN" for r in facts["roles"])
     if has_keys and has_oidc:
         mode = "BOTH"
@@ -627,11 +694,16 @@ def _job(job_id, job, line, wf, lines, report, repo):
         mode = "LONG_LIVED_KEYS"
     elif has_oidc:
         mode = "OIDC"
+    elif has_chained:
+        mode = "CHAINED_SESSION"  # P16: only an earlier role's session credentials, no OIDC here
     elif has_unknown:
         mode = "UNKNOWN"
     else:
         mode = "NONE"
     out["aws"] = {"mode": mode, "keys": facts["keys"], "roles": facts["roles"]}
+    if facts["session"]:
+        # Present only when non-empty, so the facts of every other workflow are unchanged (D15.3).
+        out["aws"]["session"] = facts["session"]
     out["uses"] = facts["uses"]
 
     # Expected sub claims: for jobs that assume a role with an OIDC token, and (not verified) for
@@ -868,6 +940,10 @@ def format_text(result):
             for key in job["aws"]["keys"]:
                 out.append(f"       key: {c(key['name'])} = {c(key['value'])} "
                            f"({c(key['where'])}, line {key['line']})")
+            for item in job["aws"].get("session", []):
+                out.append(f"       session: {c(item['name'])} = {c(item['value'])} "
+                           f"({c(item['where'])}, line {item['line']}, from step "
+                           f"{item['from_step']}: temporary credentials, not long-lived keys)")
             for role in job["aws"]["roles"]:
                 shown = role["value"] if role["resolved"] else f"UNRESOLVED {role['raw']}"
                 out.append(f"       role: {c(shown)} (line {role['line']}, via {role['via']})")

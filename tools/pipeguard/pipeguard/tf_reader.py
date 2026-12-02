@@ -29,6 +29,16 @@ SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
 MERGED_DOC_ATTRS = ("source_policy_documents", "override_policy_documents", "source_json",
                     "override_json")
 MARKER = "__PIPEGUARD_EXPR_{}__"
+# Reviewer finding R3 (Phase 5, DECISIONS D14): the top-level block types Terraform documents for a
+# .tf file. Any other one (e.g. a `statement` pasted after a data block's closing brace) makes the
+# file UNKNOWN: Terraform would reject the file, and a gate must not pass what it cannot interpret.
+# Sources (read 2026-11-27): developer.hashicorp.com/terraform/language/block/<kind> reference
+# pages (ephemeral, action, import, removed, check, moved, terraform, locals; the others from the
+# same navigation). `list` is only for .tfquery.hcl files, `run` only for test files: not .tf.
+TOP_LEVEL_BLOCKS = frozenset({
+    "terraform", "provider", "variable", "locals", "output", "module", "resource", "data",
+    "moved", "import", "check", "removed", "ephemeral", "action",
+})
 MARKER_RE = re.compile(r"__PIPEGUARD_EXPR_(\d+)__")
 
 
@@ -134,6 +144,15 @@ def _body_blocks(body):
             parts = _tree_kids(item)
             attrs[_name(parts[0])] = (parts[-1], _line(item))
     return blocks, attrs
+
+
+def _check_top_level(blocks):
+    """R3: a top-level block type Terraform does not accept rejects the whole file (fail closed);
+    nothing in the file is used, not even its valid blocks (Terraform would not use them either)."""
+    for block in blocks:
+        if block.kind not in TOP_LEVEL_BLOCKS:
+            raise TfRejected(f"file contains a top-level block '{block.kind}' that Terraform does "
+                             "not accept; cannot verify", block.line)
 
 
 def _block(tree):
@@ -583,6 +602,7 @@ def read_module(files, root):
     for path, display, text in files:
         try:
             blocks, _ = parse_file(text)
+            _check_top_level(blocks)
         except TfRejected as exc:
             results[display] = {"status": "REJECTED", "reason": exc.reason, "line": exc.line,
                                 "items": [], "modules_not_followed": []}

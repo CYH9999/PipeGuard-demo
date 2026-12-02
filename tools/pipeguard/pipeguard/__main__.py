@@ -6,6 +6,7 @@
                             [--resolve-pins] [--force]                    (Phase 4, fixer)
     python -m pipeguard gate PATH --repo OWNER/REPO [--fail-on critical|high|medium|low]
                              [--allow-unknown] [--format text|json|github] (Phase 4, gate)
+    python -m pipeguard study collect|checkov|audit-sample|analyze|report  (Phase 5, study)
 
 scan-workflows / scan-trust / scan: exit 0 whatever is found; 2 for a usage error.
 fix: 0 files written; 2 usage error or refusal (output folder, existing files, token); 3 internal error.
@@ -69,6 +70,10 @@ def _safe_stdout():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["study"]:  # its own sub-commands and options (pipeguard/study.py)
+        from pipeguard import study
+        _safe_stdout()
+        return study.main(argv[1:])
     try:
         args = _parser().parse_args(argv)
     except SystemExit as exc:

@@ -48,7 +48,14 @@ CLASS_RANK = {"EXACT": 0, "BRANCH_PATTERN": 1, "ANY_REF": 2, "ORG_WILDCARD": 3, 
               "MISSING": 5}
 CRITICAL_CLASSES = ("MISSING", "ANY_REPO")
 SEVERITY = {"PG-T00": "UNKNOWN", "PG-T01": "CRITICAL", "PG-T02": "HIGH", "PG-T03": "MEDIUM",
-            "PG-T04": "LOW"}
+            "PG-T04": "LOW", "PG-T05": "LOW"}
+# P15 (DECISIONS D15.2): the immutable format repo:NAME@ID/NAME@ID:CONTEXT where both NAMES are
+# literal and at least one ID part holds a wildcard. GitHub names cannot contain '@' (D6.3) or
+# '/', and ':' inside a value is sent as %3A (D5), so such a pattern still fixes the owner and the
+# repository by name: it is no wider than the classic value with the same names. Only the
+# protection against a released and re-registered name is lost (PG-T05, LOW). An ID is numeric.
+IMMUTABLE_ID_WILD_RE = re.compile(r"repo:([^*?@/:]+)@([0-9*?]+)/([^*?@/:]+)@([0-9*?]+):(.*)",
+                                  re.DOTALL)
 SEVERITY_RANK = {"UNKNOWN": 0, "CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4}
 DENY_NOTE = " (a Deny statement may narrow this; not evaluated)"
 CONTEXT_PREFIXES = (("ref:refs/heads/", "BRANCH"), ("ref:refs/tags/", "TAG"),
@@ -110,6 +117,8 @@ def classify_value(value, operator):
                                                     "resolved"})
         return result
     text = value.lower() if ignore_case else value
+    if wildcard and (m := id_wildcard(text)):
+        return _classify_id_wildcard(text, m, operator)
     has_wild = wildcard and any(c in text for c in "*?")
     lit = text[: min([i for i in (text.find("*"), text.find("?")) if i >= 0] or [len(text)])] \
         if wildcard else text
@@ -157,6 +166,53 @@ def classify_value(value, operator):
         result["note"] = ("IgnoreCase: an owner or repository name in other letter case also "
                           "matches; whether GitHub names are case-insensitive is not verified")
     return result
+
+
+def id_wildcard(text):
+    """The IMMUTABLE_ID_WILD_RE match of a StringLike pattern whose wildcards include one in an ID
+    part and whose owner and repository names are literal; None otherwise (P15, D15.2)."""
+    m = IMMUTABLE_ID_WILD_RE.fullmatch(text)
+    if m and any(c in m.group(2) + m.group(4) for c in "*?"):
+        return m
+    return None
+
+
+def fill_id(part, filler="999999999"):
+    """A numeric ID that matches an ID pattern: '*' -> 999999999, '12*' -> 1299999, '?' -> 9."""
+    if part in ("*", "?"):
+        return filler if part == "*" else "9"
+    return part.replace("?", "9").replace("*", "99999")
+
+
+def immutable_form(sub, owner_id, repo_id):
+    """'repo:O/R:CTX' -> 'repo:O@OID/R@RID:CTX' (None if sub is not in the classic form)."""
+    m = re.fullmatch(r"repo:([^/:@]+)/([^/:@]+):(.*)", sub, re.DOTALL)
+    return f"repo:{m.group(1)}@{owner_id}/{m.group(2)}@{repo_id}:{m.group(3)}" if m else None
+
+
+def _classify_id_wildcard(text, m, operator):
+    """P15: the class of the same value without the ID parts; the probes keep the immutable form
+    (same names, IDs filled in) and must match the original pattern, else UNKNOWN (never guess)."""
+    owner, oid, repo, rid, ctx = m.groups()
+    out = classify_value(f"repo:{owner}/{repo}:{ctx}", operator)  # no '@' left: no recursion
+    out["pattern"] = text
+    if out["class"] == "UNKNOWN":
+        return out
+    ids = (fill_id(oid), fill_id(rid, "999999998"))
+    probe = immutable_form(out["probe"], *ids) if out["probe"] else None
+    # PG-T05 evidence: the class probe (a realistic sub) or, for EXACT, the value itself.
+    id_probe = probe or immutable_form(f"repo:{owner}/{repo}:{ctx}", *ids)
+    if not (id_probe and glob_match(text, id_probe)) or (out["probe"] and
+                                                         not (probe and glob_match(text, probe))):
+        out.update({"class": "UNKNOWN", "note": "no outsider probe matched the pattern",
+                    "probe": None, "probe_kind": None})
+        return out
+    out["probe"] = probe
+    out["id_probe"] = id_probe
+    note = ("wildcard in an immutable ID part with literal names: classified like the value "
+            "without the IDs (DECISIONS D15)")
+    out["note"] = f"{out['note']}; {note}" if out.get("note") else note
+    return out
 
 
 def _pieces(text):
@@ -223,7 +279,9 @@ def _probe(pattern, cls, ignore_case):
     for kind, sub in candidates:
         if glob_match(pattern, sub, ignore_case):
             return kind, sub
-    built = pattern.replace("*", "evil").replace("?", "x")
+    # An ID part is numeric (D9): '@*' / '@?' become digits before the other wildcards.
+    built = re.sub(r"@\*", "@999999999", re.sub(r"@\?", "@9", pattern))
+    built = built.replace("*", "evil").replace("?", "x")
     if glob_match(pattern, built, ignore_case):
         return "a sub built from the pattern", built
     return None
@@ -603,12 +661,37 @@ def _statement_findings(s, file, role, deny):
         out.append(_finding("PG-T00", file, role, label, at,
                             f"Cannot verify who can assume this role: {ev.get('reason', 'unknown')}"
                             f"{deny}.", cls, ev.get("pattern"), None, None))
+    wild_id = id_wildcard_value(s)
+    if wild_id:
+        value, probe, at_line = wild_id
+        out.append(_finding("PG-T05", file, role, label, at_line or at,
+                            f"sub pattern '{value}' has a wildcard in an immutable ID: the "
+                            "protection against a released and re-registered owner or repository "
+                            f"name is lost; probe '{probe}' (same names, other IDs) matches. Write "
+                            f"the numeric IDs (DECISIONS D15){deny}.", cls, value, probe,
+                            "same names, other IDs"))
     if s["aud"] == "NOT_CHECKED":
         out.append(_finding("PG-T04", file, role, label, s["line"],
                             "aud is not checked; a workflow can choose its audience (GitHub OIDC "
                             "reference), so this is hygiene and does not change the sub class.",
                             cls, None, None, None))
     return out
+
+
+def id_wildcard_value(s):
+    """(value, probe, line) of the first positive StringLike sub value of a statement that has a
+    wildcard in an immutable ID part with literal names (PG-T05), else None. Negated operators
+    are skipped: they do not restrict sub to an allowed set (D7 S10)."""
+    for record in s["sub"]:
+        m = OPERATOR_RE.match(record["operator"])
+        if not m or m.group(2) != "StringLike":
+            continue
+        for value in record["values"]:
+            if id_wildcard(value):
+                out = classify_value(value, "StringLike")
+                if out.get("id_probe"):
+                    return value, out["id_probe"], record["line"]
+    return None
 
 
 def _finding(rule, file, role, statement, line, message, cls=None, pattern=None, probe=None,
