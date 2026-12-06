@@ -14,3 +14,5 @@ account of the AWS documentation; there is no real AWS account, role or bucket b
 - `tools/pipeguard/` is a copy of the PipeGuard package (made by `scripts/build_demo.py`).
 
 Run locally (Python 3.11+): `PYTHONPATH=tools/pipeguard python -m pipeguard gate . --repo OWNER/REPO`.
+
+Demo pull request 1 (2026-12-06 10:32): a harmless README change made by the PipeGuard Live Demo.
