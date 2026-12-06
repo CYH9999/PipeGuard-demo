@@ -1,7 +1,7 @@
-# PipeGuard fixture repo: basrashop_critical (infra/main.tf)
-# Weakness: the deploy role trusts GitHub's OIDC provider and checks only aud: no sub
-#           condition, so a workflow in ANY repository on github.com can assume it.
-#           The workflow needs only repo:acme/site:ref:refs/heads/main (final demo repo).
+# CYH9999/PipeGuard-demo: the BasraShop deploy role (placeholder AWS account).
+# Its trust policy trusts GitHub's OIDC provider but checks only aud (sts.amazonaws.com):
+# there is no sub condition, so a workflow in ANY repository on github.com can assume it.
+# The deploy workflow needs only repo:CYH9999/PipeGuard-demo:ref:refs/heads/main.
 
 resource "aws_iam_role" "basrashop_deploy" {
   name = "basrashop-deploy"

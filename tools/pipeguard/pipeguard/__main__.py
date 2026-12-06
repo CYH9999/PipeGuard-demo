@@ -7,11 +7,13 @@
     python -m pipeguard gate PATH --repo OWNER/REPO [--fail-on critical|high|medium|low]
                              [--allow-unknown] [--format text|json|github] (Phase 4, gate)
     python -m pipeguard study collect|checkov|audit-sample|analyze|report  (Phase 5, study)
+    python -m pipeguard dashboard [--port 8765] [--no-browser]           (Phase 7, local viewer)
 
 scan-workflows / scan-trust / scan: exit 0 whatever is found; 2 for a usage error.
 fix: 0 files written; 2 usage error or refusal (output folder, existing files, token); 3 internal error.
 gate: 0 pass; 1 a finding at or above --fail-on; 2 UNKNOWN without --allow-unknown; 3 usage or
 internal error (DECISIONS D12). A crash never exits 0.
+dashboard: 0 stopped with Ctrl+C; 2 refused (an address other than 127.0.0.1, or no free port).
 """
 
 import argparse
@@ -56,6 +58,11 @@ def _parser():
                    help="report UNKNOWN (cannot verify) as a warning instead of failing (exit 2)")
     g.add_argument("--format", choices=sorted(gate.FORMATS), default="text",
                    help="text (default), json, or github (workflow-command annotations)")
+    d = commands.add_parser("dashboard", help="local web viewer of scan / attack / fix / GitHub checks")
+    d.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765; the next "
+                                                          "free one of 10 if busy)")
+    d.add_argument("--no-browser", action="store_true", help="do not open the default browser")
+    d.add_argument("--host", default="127.0.0.1", help="only 127.0.0.1 is accepted (DECISIONS D17)")
     return parser
 
 
@@ -88,6 +95,8 @@ def main(argv=None):
         except Exception as exc:  # fail closed: a crash never exits 0 (no traceback text printed)
             print(f"error: internal error in gate ({type(exc).__name__}); exit 3", file=sys.stderr)
             return gate.EXIT_ERROR
+    if args.command == "dashboard":
+        return _dashboard(args)
     if args.command == "scan-trust":
         return _scan_trust(args)
     if args.command == "scan":
@@ -114,6 +123,18 @@ def main(argv=None):
     else:
         print(workflow_analyzer.format_text(result))
     return 0
+
+
+def _dashboard(args):
+    if args.host != "127.0.0.1":
+        print(f"error: refused --host {clean(args.host)}: the dashboard binds to 127.0.0.1 only (a local "
+              "viewer; DECISIONS D17)", file=sys.stderr)
+        return 2
+    if not 0 <= args.port <= 65535:
+        print("error: --port must be 0-65535", file=sys.stderr)
+        return 2
+    from pipeguard.dashboard import server  # imported only for this command
+    return server.serve(args.port, open_browser=not args.no_browser)
 
 
 def _scan_trust(args):
