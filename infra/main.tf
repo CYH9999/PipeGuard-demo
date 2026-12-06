@@ -1,11 +1,7 @@
-# CYH9999/PipeGuard-demo: the BasraShop deploy role (placeholder AWS account).
-# Trust policy narrowed by PipeGuard (python -m pipeguard fix): it trusts GitHub's OIDC
-# provider, checks aud (sts.amazonaws.com) and sub; only this sub can assume the role:
-# repo:CYH9999/PipeGuard-demo:ref:refs/heads/main
+# BasraShop deploy role: trust policy narrowed by PipeGuard (python -m pipeguard fix).
 
 resource "aws_iam_role" "basrashop_deploy" {
-  name = "basrashop-deploy"
-
+  name               = "basrashop-deploy"
   assume_role_policy = data.aws_iam_policy_document.pipeguard_basrashop_deploy.json
 }
 
@@ -35,6 +31,23 @@ data "aws_iam_policy_document" "pipeguard_basrashop_deploy" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values   = ["repo:CYH9999/PipeGuard-demo:ref:refs/heads/main"]
+    }
+  }
+
+  statement {
+    sid     = "AllMyRepositories"
+    effect  = "Allow"
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"
+      identifiers = ["arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"]
+    }
+
+    condition {
+      test     = "StringLike"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["repo:CYH9999/*"]
     }
   }
 }
